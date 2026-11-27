@@ -29,22 +29,23 @@ func main() {
 	corsOrigin := getEnv("CORS_ORIGIN", "http://localhost:5173")
 
 	// The database URL contains a password: required, never logged, never hardcoded.
+	var notes *NoteStore
 	dbURL := os.Getenv("DB_URL")
-	if dbURL == "" {
-		slog.Error("DB_URL is required")
-		os.Exit(1)
+	if dbURL != "" {
+		// Fail fast with a clear log line instead of hanging when the DB is unreachable.
+		slog.Info("connecting to the database")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		db, err := connectDB(ctx, dbURL)
+		cancel()
+		if err != nil {
+			slog.Error("cannot connect to the database", "error", err)
+			os.Exit(1)
+		}
+		defer db.Close()
+		notes = NewNoteStore(db)
+	} else {
+		slog.Warn("DB_URL is not set; starting in message-only mode")
 	}
-	// Fail fast with a clear log line instead of hanging when the DB is unreachable
-	// (e.g. a firewall that drops packets): the pod then shows CrashLoopBackOff + this error.
-	slog.Info("connecting to the database")
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	db, err := connectDB(ctx, dbURL)
-	cancel()
-	if err != nil {
-		slog.Error("cannot connect to the database", "error", err)
-		os.Exit(1)
-	}
-	notes := NewNoteStore(db)
 	h := &health{}
 
 	mux := http.NewServeMux()
@@ -53,14 +54,19 @@ func main() {
 	mux.HandleFunc("GET /api/message", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"message": message + " this is a new change and this is a new one", "version": version})
 	})
-	mux.HandleFunc("GET /api/notes", notes.list)
-	mux.HandleFunc("POST /api/notes", notes.create)
+	mux.HandleFunc("GET /api/notes", func(w http.ResponseWriter, r *http.Request) {
+		if notes == nil { http.Error(w, "database not configured", http.StatusServiceUnavailable); return }
+		notes.list(w, r)
+	})
+	mux.HandleFunc("POST /api/notes", func(w http.ResponseWriter, r *http.Request) {
+		if notes == nil { http.Error(w, "database not configured", http.StatusServiceUnavailable); return }
+		notes.create(w, r)
+	})
 
 	server := &http.Server{Addr: ":" + port, Handler: logRequests(cors(corsOrigin, mux))}
 
 	slog.Info("starting API", "port", port, "cors_origin", corsOrigin)
 	serve(server, h) // blocks until shutdown
-	db.Close()
 	slog.Info("stopped")
 }
 
